@@ -9,6 +9,7 @@
   let greeting = $state('');
   let greetingEmoji = $state('');
   let currentTime = $state('');
+  let showProfileMenu = $state(false);
 
   onMount(async () => {
     const token = localStorage.getItem('access_token');

@@ -26,7 +26,7 @@ class Settings(BaseSettings):
     ollama_model: str = "qwen2.5:7b"
     
     openrouter_api_key: str = ""
-    openrouter_model: str = "openai/gpt-4o-mini"
+    openrouter_model: str = "nvidia/nemotron-3-super-120b-a12b:free"
     
     azure_openai_api_key: str = ""
     azure_openai_endpoint: str = ""
@@ -38,7 +38,11 @@ class Settings(BaseSettings):
     custom_api_model: str = ""
     
     # Default provider: openai, anthropic, gemini, ollama, openrouter, azure, custom
-    default_provider: str = "ollama"
+    default_provider: str = "openrouter"
+    
+    # Reranker (OpenRouter)
+    reranker_enabled: bool = True
+    reranker_model: str = "nvidia/llama-nemotron-rerank-vl-1b-v2:free"
     
     # Memory / Embeddings
     embedding_provider: str = "ollama"  # openai or ollama

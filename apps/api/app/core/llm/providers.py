@@ -407,7 +407,7 @@ PROVIDER_MODELS = {
     "anthropic": ["claude-sonnet-4-20250514", "claude-3-5-sonnet-20241022", "claude-3-5-haiku-20241022", "claude-3-opus-20240229"],
     "gemini": ["gemini-2.0-flash", "gemini-2.0-flash-lite", "gemini-1.5-pro", "gemini-1.5-flash"],
     "ollama": ["qwen2.5:7b", "llama3.1:8b", "mistral:7b", "codellama:7b", "deepseek-coder:6.7b"],
-    "openrouter": ["openai/gpt-4o", "anthropic/claude-3.5-sonnet", "google/gemini-pro", "meta-llama/llama-3.1-70b-instruct"],
+    "openrouter": ["google/gemma-4-31b-it:free", "nvidia/nemotron-3-ultra-550b-a55b:free", "openai/gpt-oss-120b:free", "openai/gpt-oss-20b:free", "nvidia/nemotron-3-super-120b-a12b:free"],
     "azure": [],  # Deployment names are user-specific
     "custom": [],  # Model names are user-specific
 }

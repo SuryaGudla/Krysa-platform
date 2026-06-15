@@ -15,6 +15,7 @@ from app.modules.knowledge.vectorstore import (
     store_chunks, delete_document_vectors, delete_collection as delete_qdrant_collection,
     vector_search, hybrid_search,
 )
+from app.core.reranker import rerank_results
 
 
 class KnowledgeService:
@@ -329,19 +330,28 @@ class KnowledgeService:
         min_score: float = 0.0,
         use_hybrid: bool = False,
     ) -> List[dict]:
-        """Search a collection semantically."""
+        """Search a collection semantically with optional reranking."""
         collection = await KnowledgeService.get_collection(db, collection_id, owner_id)
         if not collection:
             return []
 
+        # Fetch more results than needed so reranker has a good pool
+        fetch_limit = limit * 3
+
         if use_hybrid:
-            return await hybrid_search(
-                collection.vector_collection, query, limit=limit, min_score=min_score
+            results = await hybrid_search(
+                collection.vector_collection, query, limit=fetch_limit, min_score=min_score
             )
         else:
-            return await vector_search(
-                collection.vector_collection, query, limit=limit, min_score=min_score
+            results = await vector_search(
+                collection.vector_collection, query, limit=fetch_limit, min_score=min_score
             )
+
+        # Rerank results using OpenRouter reranker
+        if results:
+            results = await rerank_results(query, results, top_n=limit)
+
+        return results[:limit]
 
     @staticmethod
     async def get_rag_context(
@@ -355,6 +365,7 @@ class KnowledgeService:
     ) -> Tuple[str, List[dict]]:
         """
         Retrieve RAG context from multiple collections.
+        Uses reranking for better relevance ordering.
         Returns (context_text, citations).
         """
         all_results: List[dict] = []
@@ -365,8 +376,10 @@ class KnowledgeService:
             )
             all_results.extend(results)
 
-        # Sort all results by score and take top-k
-        all_results.sort(key=lambda x: x["score"], reverse=True)
+        # Rerank merged results across all collections
+        if len(all_results) > limit:
+            all_results = await rerank_results(query, all_results, top_n=limit)
+
         top_results = all_results[:limit]
 
         if not top_results:

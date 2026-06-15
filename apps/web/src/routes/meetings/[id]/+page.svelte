@@ -285,16 +285,24 @@
     interimTranscript = '';
   }
 
+  // Detected questions that haven't been answered yet (for Manual mode)
+  let pendingQuestions = $state<Array<{ question: string; timestamp: string }>>([]);
+
   async function handleRecognizedSpeech(text: string, speaker: string = 'interviewer') {
     if (!text || !session) return;
     const entry = await addTranscript(sessionId, { speaker, content: text, timestamp_ms: elapsedSeconds * 1000 });
     transcript = [...transcript, entry];
     scrollTranscript();
 
-    // Auto-answer: detect if this is a question and generate answer
-    if (autoAnswer && isSessionLive) {
-      if (isLikelyQuestion(text)) {
+    // Detect questions during live transcription
+    if (isSessionLive && isLikelyQuestion(text)) {
+      if (autoAnswer) {
+        // Auto mode: generate answer immediately
         generateAIAnswer(text);
+      } else {
+        // Manual mode: show question in right panel with "Answer" button
+        pendingQuestions = [...pendingQuestions, { question: text, timestamp: currentTime() }];
+        scrollAnswers();
       }
     }
   }
@@ -384,14 +392,14 @@
     const entry = await addTranscript(sessionId, { speaker: 'interviewer', content: text, timestamp_ms: elapsedSeconds * 1000 });
     transcript = [...transcript, entry];
     scrollTranscript();
-    // Generate AI answer for the interviewer's question
-    if (autoAnswer) {
-      await generateAIAnswer(text);
-    }
+    // Always generate AI answer for manually typed questions (regardless of auto/manual mode)
+    await generateAIAnswer(text);
   }
 
   async function handleAnswerThis(question: string) {
     // Manual "Answer" button — generate AI answer for a specific question
+    // Remove from pending questions
+    pendingQuestions = pendingQuestions.filter(q => q.question !== question);
     await generateAIAnswer(question);
   }
 
@@ -716,11 +724,30 @@
 
         <!-- AI Answers Area -->
         <div bind:this={answersEl} class="flex-1 overflow-y-auto px-5 py-4 space-y-5">
-          {#if aiAnswers.length === 0 && !isThinking}
+          {#if aiAnswers.length === 0 && pendingQuestions.length === 0 && !isThinking}
             <div class="text-center py-20 text-gray-400">
               <p class="text-sm">AI answers will appear here when questions are detected.</p>
             </div>
           {/if}
+
+          <!-- Pending questions (Manual mode) — shown with "Answer" button -->
+          {#each pendingQuestions as item, i (i)}
+            <div class="space-y-2 p-3 bg-orange-50 border border-orange-200 rounded-xl">
+              <div class="flex items-start gap-2">
+                <span class="text-sm">💬</span>
+                <div class="flex-1">
+                  <p class="text-sm text-gray-800"><strong>Detected Question:</strong> {item.question}</p>
+                  <p class="text-[10px] text-gray-400 mt-1">{item.timestamp}</p>
+                </div>
+              </div>
+              <button
+                onclick={() => handleAnswerThis(item.question)}
+                class="ml-6 px-3 py-1.5 text-xs font-medium bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition-colors"
+              >
+                Generate Answer
+              </button>
+            </div>
+          {/each}
 
           {#if isThinking}
             <div class="flex items-center gap-2 text-sm text-blue-500">
