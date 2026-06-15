@@ -71,7 +71,7 @@
   </div>
 
   <!-- Header -->
-  <header class="relative z-10 border-b border-brand-border/30 backdrop-blur-md bg-brand-dark/80 sticky top-0">
+  <header class="relative z-30 border-b border-brand-border/30 backdrop-blur-md bg-brand-dark/80 sticky top-0">
     <div class="max-w-7xl mx-auto px-6 py-3 flex items-center justify-between">
       <div class="flex items-center gap-3.5">
         <!-- Animated 3D Logo -->

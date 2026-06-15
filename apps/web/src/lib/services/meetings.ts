@@ -83,7 +83,64 @@ export async function getAIAssist(sessionId: string, content: string, mode = 'su
   return handleResponse(res);
 }
 
+/**
+ * Stream AI assistance as SSE — tokens arrive as they are generated.
+ * Returns the response body as a ReadableStream.
+ */
+export async function streamAIAssist(
+  sessionId: string,
+  content: string,
+  mode = 'answer',
+  signal?: AbortSignal
+): Promise<ReadableStream<Uint8Array> | null> {
+  const token = localStorage.getItem('access_token');
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+
+  const res = await fetch(`http://localhost:8001/api/v1/meetings/sessions/${sessionId}/assist-stream`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ content, mode }),
+    signal,
+  });
+
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail));
+  }
+
+  return res.body;
+}
+
+/**
+ * Detect if text is a question using backend intelligence.
+ */
+export async function detectQuestion(text: string): Promise<{ is_question: boolean; confidence: number; category: string }> {
+  const res = await authFetch('/meetings/detect-question', {
+    method: 'POST',
+    body: JSON.stringify({ text }),
+  });
+  return handleResponse(res);
+}
+
 // ─── Documents ────────────────────────────────────────────────────────────────
+
+export interface SessionSummary {
+  summary: string;
+  topics: string[];
+  qa_pairs: Array<{ question: string; answer_given: string; quality: string }>;
+  insights: Array<{ type: string; text: string }>;
+  next_steps: string[];
+  overall_rating: string;
+  key_takeaways: string[];
+}
+
+export async function getSessionSummary(sessionId: string): Promise<SessionSummary> {
+  const res = await authFetch(`/meetings/sessions/${sessionId}/summary`, { method: 'POST' });
+  return handleResponse<SessionSummary>(res);
+}
+
+// ─── Documents (original) ─────────────────────────────────────────────────────
 
 export async function listMeetingDocs(docType?: string): Promise<MeetingDocument[]> {
   const qs = docType ? `?doc_type=${docType}` : '';

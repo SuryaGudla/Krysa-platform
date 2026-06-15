@@ -1,10 +1,33 @@
 import type { Conversation, Message } from '$lib/types/chat';
 
+const STORAGE_KEY = 'krysa_chat_conversations';
+
+function loadFromStorage(): Conversation[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const data = localStorage.getItem(STORAGE_KEY);
+    if (data) return JSON.parse(data);
+  } catch { /* ignore parse errors */ }
+  return [];
+}
+
+function saveToStorage(conversations: Conversation[]) {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(conversations));
+  } catch { /* ignore quota errors */ }
+}
+
 function createChatStore() {
-  let conversations = $state<Conversation[]>([]);
+  let conversations = $state<Conversation[]>(loadFromStorage());
   let activeConversationId = $state<string | null>(null);
   let isStreaming = $state(false);
   let searchQuery = $state('');
+
+  // Set active to most recent on init
+  if (conversations.length > 0 && !activeConversationId) {
+    activeConversationId = conversations[0].id;
+  }
 
   const activeConversation = $derived(
     conversations.find((c) => c.id === activeConversationId) ?? null
@@ -28,6 +51,10 @@ function createChatStore() {
     conversations.filter((c) => !c.pinned)
   );
 
+  function persist() {
+    saveToStorage(conversations);
+  }
+
   function createConversation(): Conversation {
     const conv: Conversation = {
       id: crypto.randomUUID(),
@@ -39,6 +66,7 @@ function createChatStore() {
     };
     conversations = [conv, ...conversations];
     activeConversationId = conv.id;
+    persist();
     return conv;
   }
 
@@ -55,6 +83,7 @@ function createChatStore() {
         updatedAt: new Date().toISOString(),
       };
     });
+    persist();
   }
 
   function updateMessage(conversationId: string, messageId: string, content: string) {
@@ -68,6 +97,7 @@ function createChatStore() {
         updatedAt: new Date().toISOString(),
       };
     });
+    persist();
   }
 
   function removeMessagesAfter(conversationId: string, messageId: string) {
@@ -81,6 +111,7 @@ function createChatStore() {
         updatedAt: new Date().toISOString(),
       };
     });
+    persist();
   }
 
   function updateStreamingMessage(conversationId: string, messageId: string, chunk: string) {
@@ -106,12 +137,14 @@ function createChatStore() {
         updatedAt: new Date().toISOString(),
       };
     });
+    persist();
   }
 
   function togglePin(conversationId: string) {
     conversations = conversations.map((c) =>
       c.id === conversationId ? { ...c, pinned: !c.pinned } : c
     );
+    persist();
   }
 
   function deleteConversation(conversationId: string) {
@@ -119,12 +152,14 @@ function createChatStore() {
     if (activeConversationId === conversationId) {
       activeConversationId = conversations[0]?.id ?? null;
     }
+    persist();
   }
 
   function updateTitle(conversationId: string, title: string) {
     conversations = conversations.map((c) =>
       c.id === conversationId ? { ...c, title } : c
     );
+    persist();
   }
 
   function setSearchQuery(query: string) {

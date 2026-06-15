@@ -1,5 +1,6 @@
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, Form
+from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
@@ -211,6 +212,109 @@ async def get_ai_assist(
         source=None,
     )
 
+
+# ─── Post-Meeting Summary ─────────────────────────────────────────────────────
+
+@router.post("/sessions/{session_id}/summary")
+async def generate_session_summary(
+    session_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    """Generate a comprehensive post-meeting summary with discussion topics, Q&A, and insights."""
+    session = await MeetingService.get_session(db, session_id, current_user.id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+
+    transcripts = await MeetingService.get_transcripts(db, session_id)
+    if not transcripts:
+        return {"summary": "", "topics": [], "qa_pairs": [], "insights": []}
+
+    # Build transcript text
+    transcript_text = "\n".join(
+        f"[{t.speaker}] {t.content}" for t in transcripts
+    )
+
+    # Get project/document context
+    project_context = ""
+    if session.project_id:
+        project_context = await ProjectService.get_project_context(db, session.project_id, current_user.id)
+
+    from app.core.llm import get_provider
+    import json as _json
+
+    system_prompt = f"""You are an AI meeting analyst. Analyze the following interview/meeting transcript and produce a structured summary.
+
+Meeting details:
+- Title: {session.title}
+- Role: {session.role or 'Not specified'}
+- Company: {session.company or 'Not specified'}
+- Type: {session.session_type or 'interview'}
+- Duration: {session.duration_seconds or 0} seconds
+
+{f"Project context: {project_context[:2000]}" if project_context else ""}
+
+Return a JSON object with exactly this structure:
+{{
+  "summary": "2-3 sentence overview of the meeting/interview",
+  "topics": ["topic1", "topic2", ...],
+  "qa_pairs": [
+    {{"question": "...", "answer_given": "...", "quality": "good|average|needs_improvement"}},
+    ...
+  ],
+  "insights": [
+    {{"type": "strength|weakness|suggestion|observation", "text": "..."}},
+    ...
+  ],
+  "next_steps": ["action item 1", "action item 2", ...],
+  "overall_rating": "excellent|good|average|needs_improvement",
+  "key_takeaways": ["takeaway 1", "takeaway 2", ...]
+}}
+
+Be concise. Identify the main discussion topics, extract question-answer pairs from the conversation, provide performance insights, and suggest next steps."""
+
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": f"Transcript:\n{transcript_text[:8000]}"},
+    ]
+
+    try:
+        provider = get_provider(session.provider or None)
+    except ValueError:
+        provider = get_provider()
+
+    full_response = ""
+    async for chunk in provider.stream(messages, model=session.model or None):
+        if chunk.startswith("data: ") and chunk.strip() != "data: [DONE]":
+            data_str = chunk[6:].strip()
+            try:
+                data = _json.loads(data_str)
+                if "content" in data:
+                    full_response += data["content"]
+            except Exception:
+                pass
+
+    # Try to parse as JSON
+    try:
+        # Find JSON in the response (might be wrapped in markdown)
+        json_start = full_response.find('{')
+        json_end = full_response.rfind('}') + 1
+        if json_start >= 0 and json_end > json_start:
+            result = _json.loads(full_response[json_start:json_end])
+            return result
+    except Exception:
+        pass
+
+    # Fallback: return raw summary
+    return {
+        "summary": full_response.strip(),
+        "topics": [],
+        "qa_pairs": [],
+        "insights": [],
+        "next_steps": [],
+        "overall_rating": "unknown",
+        "key_takeaways": [],
+    }
 
 # ─── Documents (Resumes, CVs, Notes) ──────────────────────────────────────────
 
@@ -442,6 +546,12 @@ async def transcribe_websocket(websocket: WebSocket):
     """
     WebSocket endpoint that receives audio chunks from the browser
     and forwards them to Deepgram for real-time transcription.
+    
+    Features:
+    - Speaker diarization (distinguishes interviewer vs candidate)
+    - Interim results for low-latency display
+    - Utterance end detection for buffering
+    - Automatic reconnection signaling
     """
     await websocket.accept()
 
@@ -451,6 +561,7 @@ async def transcribe_websocket(websocket: WebSocket):
         await websocket.close()
         return
 
+    # Enhanced Deepgram configuration with diarization
     deepgram_url = (
         "wss://api.deepgram.com/v1/listen"
         "?model=nova-2"
@@ -459,6 +570,9 @@ async def transcribe_websocket(websocket: WebSocket):
         "&interim_results=true"
         "&utterance_end_ms=1500"
         "&punctuate=true"
+        "&diarize=true"
+        "&endpointing=300"
+        "&vad_events=true"
     )
 
     try:
@@ -468,11 +582,17 @@ async def transcribe_websocket(websocket: WebSocket):
         await websocket.close()
         return
 
+    reconnect_attempts = 0
+    max_reconnects = 3
+
     try:
         async with websockets.connect(
             deepgram_url,
-            additional_headers={"Authorization": f"Token {deepgram_key}"},
+            extra_headers={"Authorization": f"Token {deepgram_key}"},
         ) as deepgram_ws:
+
+            reconnect_attempts = 0  # Reset on successful connection
+            await websocket.send_json({"type": "connected", "message": "Deepgram connected with diarization"})
 
             async def forward_audio():
                 """Forward audio from browser to Deepgram."""
@@ -482,19 +602,19 @@ async def transcribe_websocket(websocket: WebSocket):
                         if "bytes" in message:
                             await deepgram_ws.send(message["bytes"])
                         elif "text" in message:
-                            # Might receive close or text frames
-                            break
+                            data = message.get("text", "")
+                            if data == "close":
+                                break
                 except (WebSocketDisconnect, Exception):
                     pass
                 finally:
-                    # Signal Deepgram we're done
                     try:
                         await deepgram_ws.send(b'')
                     except:
                         pass
 
             async def forward_transcripts():
-                """Forward Deepgram transcripts back to browser."""
+                """Forward Deepgram transcripts back to browser with diarization."""
                 try:
                     async for message in deepgram_ws:
                         result = json.loads(message)
@@ -502,21 +622,44 @@ async def transcribe_websocket(websocket: WebSocket):
                         if result.get("type") == "Results":
                             channel = result.get("channel", {})
                             alternatives = channel.get("alternatives", [])
-                            if alternatives:
-                                text = alternatives[0].get("transcript", "")
-                                is_final = result.get("is_final", False)
+                            if not alternatives:
+                                continue
+                            
+                            alt = alternatives[0]
+                            text = alt.get("transcript", "")
+                            is_final = result.get("is_final", False)
+                            confidence = alt.get("confidence", 0)
 
-                                if text.strip():
-                                    await websocket.send_json({
-                                        "type": "transcript",
-                                        "text": text,
-                                        "is_final": is_final,
-                                        "speaker": "interviewer",
-                                        "confidence": alternatives[0].get("confidence", 0),
-                                    })
+                            if not text.strip():
+                                continue
+
+                            # Extract speaker from diarization
+                            # Deepgram diarize returns speaker IDs in words
+                            words = alt.get("words", [])
+                            speaker_id = 0
+                            if words:
+                                # Use the most common speaker in this segment
+                                speakers = [w.get("speaker", 0) for w in words if "speaker" in w]
+                                if speakers:
+                                    speaker_id = max(set(speakers), key=speakers.count)
+
+                            # Map speaker ID: 0 = interviewer (screen audio is primary), 1 = candidate (mic)
+                            speaker = "interviewer" if speaker_id == 0 else "candidate"
+
+                            await websocket.send_json({
+                                "type": "transcript",
+                                "text": text,
+                                "is_final": is_final,
+                                "speaker": speaker,
+                                "speaker_id": speaker_id,
+                                "confidence": confidence,
+                            })
 
                         elif result.get("type") == "UtteranceEnd":
                             await websocket.send_json({"type": "utterance_end"})
+
+                        elif result.get("type") == "SpeechStarted":
+                            await websocket.send_json({"type": "speech_started"})
 
                 except (WebSocketDisconnect, Exception):
                     pass
@@ -525,8 +668,13 @@ async def transcribe_websocket(websocket: WebSocket):
             await asyncio.gather(forward_audio(), forward_transcripts())
 
     except Exception as e:
+        reconnect_attempts += 1
         try:
-            await websocket.send_json({"type": "error", "message": f"Connection failed: {str(e)}"})
+            await websocket.send_json({
+                "type": "error",
+                "message": f"Connection failed: {str(e)}",
+                "reconnect": reconnect_attempts < max_reconnects,
+            })
         except:
             pass
     finally:
@@ -534,3 +682,196 @@ async def transcribe_websocket(websocket: WebSocket):
             await websocket.close()
         except:
             pass
+
+
+# ─── Streaming AI Assist (SSE) ────────────────────────────────────────────────
+
+from fastapi.responses import StreamingResponse
+from starlette.responses import Response
+
+@router.post("/sessions/{session_id}/assist-stream")
+async def get_ai_assist_stream(
+    session_id: str,
+    data: AIAssistRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    """
+    Stream AI assistance as Server-Sent Events for real-time answer display.
+    Tokens are streamed as they are generated.
+    """
+    session = await MeetingService.get_session(db, session_id, current_user.id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+    if session.status != "active":
+        raise HTTPException(status_code=400, detail="Session is not active")
+
+    async def generate():
+        from app.core.llm import get_provider
+
+        # Build context (same as get_ai_suggestion but streamed)
+        project_context = ""
+        if session.project_id:
+            project_context = await ProjectService.get_project_context(db, session.project_id, current_user.id)
+
+        doc_context = ""
+        if session.document_ids:
+            docs = []
+            for doc_id in session.document_ids[:5]:
+                doc = await db.get(MeetingDocument, doc_id)
+                if doc and doc.content_text:
+                    docs.append(f"[{doc.doc_type.upper()}: {doc.filename}]\n{doc.content_text[:3000]}")
+            if docs:
+                doc_context = "\n\n".join(docs)
+
+        # Get recent transcript (last 5 minutes worth, or last 15 entries)
+        transcripts = await MeetingService.get_transcripts(db, session_id)
+        recent = transcripts[-15:] if transcripts else []
+        transcript_context = "\n".join(
+            f"{t.speaker}: {t.content}" for t in recent
+        )
+
+        # Interview-mode-specific system prompts
+        interview_type = session.session_type or "interview"
+        role = session.role or "the position"
+        company = session.company or "the company"
+
+        if data.mode == "answer":
+            system = _build_answer_prompt(interview_type, role, company)
+        elif data.mode == "coach":
+            system = (
+                f"You are an AI interview coach. The user is in a {interview_type} "
+                f"for the role of {role} at {company}. "
+                f"Provide coaching tips, suggest improvements. Be concise — 2-3 sentences max."
+            )
+        else:
+            system = (
+                f"You are a real-time AI assistant during a {interview_type}. "
+                f"Role: {role}. Company: {company}. "
+                f"Be brief, helpful, actionable. 1-3 sentences."
+            )
+
+        if session.system_instructions:
+            system += f"\n\nAdditional instructions: {session.system_instructions}"
+
+        messages = [{"role": "system", "content": system}]
+        if project_context:
+            messages.append({"role": "system", "content": f"Project context:\n{project_context}"})
+        if doc_context:
+            messages.append({"role": "system", "content": f"Reference documents:\n{doc_context}"})
+        if transcript_context:
+            messages.append({"role": "system", "content": f"Recent conversation:\n{transcript_context}"})
+        if session.context_notes:
+            messages.append({"role": "system", "content": f"Notes: {session.context_notes}"})
+        messages.append({"role": "user", "content": data.content})
+
+        try:
+            provider = get_provider(session.provider or None)
+        except ValueError:
+            provider = get_provider()
+
+        async for chunk in provider.stream(messages, model=session.model or None):
+            if chunk.startswith("data: ") and chunk.strip() != "data: [DONE]":
+                # Forward token directly as SSE
+                yield chunk
+            elif chunk.strip() == "data: [DONE]":
+                yield "data: [DONE]\n\n"
+                return
+
+        yield "data: [DONE]\n\n"
+
+    return StreamingResponse(
+        generate(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+def _build_answer_prompt(interview_type: str, role: str, company: str) -> str:
+    """Build specialized system prompts based on interview type."""
+    
+    base = (
+        f"You are an AI assistant helping a candidate in a live {interview_type} "
+        f"for the role of {role} at {company}. "
+    )
+    
+    # Role-specific instructions
+    role_lower = role.lower()
+    
+    if any(kw in role_lower for kw in ['devops', 'sre', 'platform', 'infrastructure', 'cloud']):
+        base += (
+            "You specialize in DevOps, cloud infrastructure, CI/CD, Kubernetes, Terraform, AWS/GCP/Azure. "
+            "Give technically deep answers with real tool names and specific practices. "
+        )
+    elif any(kw in role_lower for kw in ['frontend', 'react', 'vue', 'angular', 'ui', 'ux']):
+        base += (
+            "You specialize in frontend development, React/Vue/Angular, CSS, accessibility, performance. "
+            "Give technically specific answers about rendering, state management, and UX patterns. "
+        )
+    elif any(kw in role_lower for kw in ['backend', 'java', 'python', 'golang', 'node', 'api']):
+        base += (
+            "You specialize in backend development, APIs, databases, system design, microservices. "
+            "Give technically specific answers about architecture, scalability, and code quality. "
+        )
+    elif any(kw in role_lower for kw in ['full stack', 'fullstack', 'software engineer', 'software developer']):
+        base += (
+            "You specialize in full-stack software engineering. "
+            "Cover both frontend and backend topics with depth. "
+        )
+    elif any(kw in role_lower for kw in ['data', 'ml', 'machine learning', 'ai', 'analytics']):
+        base += (
+            "You specialize in data engineering, machine learning, and analytics. "
+            "Give technically precise answers about models, pipelines, and data systems. "
+        )
+    elif any(kw in role_lower for kw in ['manager', 'lead', 'director', 'vp']):
+        base += (
+            "You specialize in engineering leadership, team management, project delivery. "
+            "Give answers that demonstrate leadership, strategic thinking, and people skills. "
+        )
+    
+    base += (
+        "\n\nAnswer guidelines:\n"
+        "- Be concise but thorough (3-5 sentences for simple Qs, more for complex)\n"
+        "- Use the candidate's resume/documents when relevant\n"
+        "- For behavioral questions, use STAR format (Situation, Task, Action, Result)\n"
+        "- For technical questions, be specific with tools, versions, metrics\n"
+        "- Sound natural — this will be spoken aloud, not read\n"
+        "- Avoid generic AI phrasing like 'I believe' or 'It's important to note'\n"
+        "- Reference specific projects or experiences from the documents when possible\n"
+        "- If the question is about experience you can find in the resume, personalize the answer\n"
+    )
+    
+    return base
+
+
+# ─── Question Detection Endpoint ──────────────────────────────────────────────
+
+from pydantic import BaseModel as _BaseModel
+
+class _QuestionDetectRequest(_BaseModel):
+    text: str
+
+@router.post("/detect-question")
+async def detect_question_endpoint(
+    data: _QuestionDetectRequest,
+    current_user=Depends(get_current_user),
+):
+    """
+    Detect if text is a question and return confidence.
+    Used by frontend for intelligent question detection.
+    """
+    from app.modules.meetings.question_detector import detect_question
+    
+    text = data.text
+    result = detect_question(text)
+    
+    return {
+        "is_question": result.is_question,
+        "confidence": result.confidence,
+        "category": result.category,
+    }
+
