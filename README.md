@@ -290,8 +290,3 @@ krysa-platform/
 2. Extend `VectorDBProvider` base class
 3. Register in `apps/api/app/core/vectordb/registry.py`
 
----
-
-## License
-
-MIT
