@@ -642,13 +642,13 @@
 
     <!-- End Confirm -->
     {#if showEndConfirm}
-      <div class="fixed inset-0 z-50 flex items-center justify-center">
+      <div class="fixed inset-0 z-[9999] flex items-center justify-center">
         <button class="absolute inset-0 bg-black/50" onclick={() => (showEndConfirm = false)} aria-label="close"></button>
         <div class="relative bg-white rounded-2xl shadow-2xl w-full max-w-sm mx-4 p-6">
-          <h3 class="text-lg font-bold mb-3">End Session?</h3>
+          <h3 class="text-lg font-bold text-gray-900 mb-3">End Session?</h3>
           <p class="text-sm text-gray-600 mb-6">Stops recording and saves transcript.</p>
           <div class="flex gap-3">
-            <button onclick={() => (showEndConfirm = false)} class="flex-1 py-2.5 border rounded-xl text-sm font-medium hover:bg-gray-50">Cancel</button>
+            <button onclick={() => (showEndConfirm = false)} class="flex-1 py-2.5 border border-gray-300 rounded-xl text-sm font-medium text-gray-700 hover:bg-gray-50">Cancel</button>
             <button onclick={handleEndSession} class="flex-1 py-2.5 bg-red-600 text-white rounded-xl text-sm font-medium hover:bg-red-700">End</button>
           </div>
         </div>
