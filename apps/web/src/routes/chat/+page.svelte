@@ -14,6 +14,8 @@
       goto('/');
       return;
     }
+    // Load conversations for the current user
+    chatStore.reload();
   });
 
   function toggleSidebar() {

@@ -177,11 +177,17 @@
   async function startListening() {
     if (!screenStream) return;
     const audioTracks = screenStream.getAudioTracks();
+    console.log(`🎙️ Audio tracks found: ${audioTracks.length}`);
+    
     if (audioTracks.length === 0) {
-      interimTranscript = '⚠️ No audio detected. Re-share with "Share tab audio" enabled.';
+      interimTranscript = '⚠️ No tab audio — using microphone for transcription';
+      // No tab audio: use browser speech recognition (microphone)
+      startBrowserSpeechRecognition();
+      isListening = true;
       return;
     }
 
+    // We have audio tracks — use Deepgram
     const audioStream = new MediaStream(audioTracks);
     try {
       const micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -193,8 +199,12 @@
       micSource.connect(destination);
       startDeepgramTranscription(destination.stream);
     } catch {
+      console.log('🎙️ No mic access, using screen audio only');
       startDeepgramTranscription(audioStream);
     }
+    
+    // Also start browser SR as backup (picks up your mic even if Deepgram fails)
+    startBrowserSpeechRecognition();
     isListening = true;
   }
 
@@ -210,8 +220,10 @@
 
       try {
         mediaRecorder = new MediaRecorder(audioStream, { mimeType: 'audio/webm;codecs=opus' });
+        console.log('🎙️ MediaRecorder created with audio/webm;codecs=opus');
       } catch {
         mediaRecorder = new MediaRecorder(audioStream);
+        console.log('🎙️ MediaRecorder created with default mimeType');
       }
 
       mediaRecorder.ondataavailable = (event) => {
@@ -219,16 +231,21 @@
           deepgramSocket.send(event.data);
         }
       };
+      mediaRecorder.onerror = (e) => { console.error('🎙️ MediaRecorder error:', e); };
       mediaRecorder.start(250);
+      console.log('🎙️ MediaRecorder started (250ms chunks)');
     };
 
     deepgramSocket.onmessage = (event) => {
       try {
         const data = JSON.parse(event.data);
-        if (data.type === 'transcript') {
+        if (data.type === 'connected') {
+          console.log('🎙️ Backend confirmed:', data.message);
+        } else if (data.type === 'transcript') {
           if (data.is_final) {
             const text = data.text.trim();
             if (text) {
+              console.log(`🎙️ Final transcript: [${data.speaker}] "${text}"`);
               // Add to speech buffer for aggregation instead of processing immediately
               addToSpeechBuffer(text, data.speaker || 'interviewer');
             }
@@ -241,6 +258,7 @@
           scheduleBufferFlush();
         } else if (data.type === 'error') {
           console.warn('Deepgram error:', data.message);
+          interimTranscript = `⚠️ ${data.message}`;
           if (data.reconnect !== false) {
             reconnectDeepgram(audioStream);
           } else {
@@ -252,8 +270,8 @@
       } catch { /* ignore parse errors */ }
     };
 
-    deepgramSocket.onerror = () => {
-      console.warn('WebSocket error');
+    deepgramSocket.onerror = (e) => {
+      console.error('🎙️ WebSocket error:', e);
       deepgramReady = false;
       reconnectDeepgram(audioStream);
     };
@@ -277,44 +295,19 @@
     setTimeout(() => { if (isListening && isSessionLive) startDeepgramTranscription(audioStream); }, delay);
   }
 
-  // ─── Speech Buffer (Aggregation + Silence Detection) ────────────────────────
+  // ─── Speech Buffer (Utterance-per-line like Parakeet) ─────────────────────────
   function addToSpeechBuffer(text: string, speaker: string) {
-    console.log(`[KRYSA] 🔤 Buffer add: speaker="${speaker}" text="${text}"`);
-    speechBuffer = [...speechBuffer, { text, speaker, time: Date.now() }];
-    scheduleBufferFlush();
+    console.log(`[KRYSA] 🔤 New utterance: speaker="${speaker}" text="${text}"`);
+    // Each final transcript becomes its own line immediately — no combining
+    handleRecognizedSpeech(text, speaker);
   }
 
   function scheduleBufferFlush() {
-    if (bufferTimer) clearTimeout(bufferTimer);
-    bufferTimer = setTimeout(() => flushSpeechBuffer(), SILENCE_THRESHOLD_MS);
+    // No-op: we process each utterance immediately now
   }
 
   async function flushSpeechBuffer() {
-    if (speechBuffer.length === 0) return;
-    console.log(`[KRYSA] 🔄 Flushing speech buffer (${speechBuffer.length} items)`);
-
-    // Group by speaker, combining utterances within aggregation window
-    const groups: Array<{ speaker: string; texts: string[]; time: number }> = [];
-    let current: { speaker: string; texts: string[]; time: number } | null = null;
-
-    for (const item of speechBuffer) {
-      if (!current || current.speaker !== item.speaker || (item.time - current.time) > AGGREGATION_WINDOW_MS) {
-        if (current) groups.push(current);
-        current = { speaker: item.speaker, texts: [item.text], time: item.time };
-      } else {
-        current.texts.push(item.text);
-      }
-    }
-    if (current) groups.push(current);
-
-    speechBuffer = [];
-
-    // Process each group
-    for (const group of groups) {
-      const combinedText = group.texts.join(' ').trim();
-      if (!combinedText) continue;
-      await handleRecognizedSpeech(combinedText, group.speaker);
-    }
+    // No-op: we process each utterance immediately now
   }
 
   // ─── Speech Recognition Fallback ───────────────────────────────────────────
@@ -572,6 +565,90 @@
   function clearTranscript() { transcript = []; }
   function scrollTranscript() { setTimeout(() => { if (transcriptEl) transcriptEl.scrollTop = transcriptEl.scrollHeight; }, 50); }
   function scrollAnswers() { setTimeout(() => { if (answersEl) answersEl.scrollTop = answersEl.scrollHeight; }, 50); }
+
+  /** "Answer" button: takes the last interviewer transcript entry and generates an AI answer */
+  function handleAnswerButton() {
+    // Find the last interviewer message in transcript
+    const lastInterviewerMsg = [...transcript].reverse().find(t => t.speaker === 'interviewer');
+    if (lastInterviewerMsg) {
+      generateStreamingAnswer(lastInterviewerMsg.content, 'general');
+    } else if (manualInput.trim()) {
+      handleSendManual();
+    } else {
+      // No transcript yet — prompt user
+      alert('No interviewer question detected yet. Type one manually or wait for transcription.');
+    }
+  }
+
+  /** Take a screenshot of the shared screen and get AI to answer based on it */
+  async function takeScreenshot() {
+    if (!videoEl || !screenStream) {
+      alert('No screen is being shared. Share your screen first.');
+      return;
+    }
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = videoEl.videoWidth;
+      canvas.height = videoEl.videoHeight;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.drawImage(videoEl, 0, 0);
+      const base64Image = canvas.toDataURL('image/png');
+
+      // Show a thinking state
+      const answerIdx = aiAnswers.length;
+      aiAnswers = [...aiAnswers, { question: '📸 Screenshot analysis', answer: '', timestamp: currentTime(), streaming: true, category: 'screenshot' }];
+      isThinking = true;
+      scrollAnswers();
+
+      // Send screenshot to backend for vision analysis
+      const token = localStorage.getItem('access_token');
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (token) headers['Authorization'] = `Bearer ${token}`;
+
+      const res = await fetch(`http://localhost:8001/api/v1/meetings/sessions/${sessionId}/screenshot-assist`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ image: base64Image }),
+      });
+
+      if (res.ok && res.body) {
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let fullAnswer = '';
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const chunk = decoder.decode(value, { stream: true });
+          const lines = chunk.split('\n');
+          for (const line of lines) {
+            if (line.startsWith('data: ')) {
+              const dataStr = line.slice(6).trim();
+              if (dataStr === '[DONE]') break;
+              try {
+                const data = JSON.parse(dataStr);
+                if (data.content) {
+                  fullAnswer += data.content;
+                  aiAnswers = aiAnswers.map((a, i) => i === answerIdx ? { ...a, answer: fullAnswer } : a);
+                  scrollAnswers();
+                }
+              } catch { /* skip */ }
+            }
+          }
+        }
+        aiAnswers = aiAnswers.map((a, i) => i === answerIdx ? { ...a, answer: fullAnswer || 'No response generated.', streaming: false } : a);
+      } else {
+        // Fallback: use text-based assist with a description
+        const errorText = await res.text().catch(() => '');
+        aiAnswers = aiAnswers.map((a, i) => i === answerIdx ? { ...a, answer: `Could not analyze screenshot: ${errorText || res.statusText}`, streaming: false } : a);
+      }
+    } catch (e) {
+      console.error('Screenshot analysis failed:', e);
+    } finally {
+      isThinking = false;
+    }
+  }
 
   async function handleEndSession() {
     if (!session) return;
@@ -891,54 +968,36 @@
           </div>
         </div>
 
-        <!-- Live Transcript with speaker badges -->
-        <div bind:this={transcriptEl} class="flex-1 overflow-y-auto px-4 py-3 space-y-3">
-          {#if transcript.length === 0 && !interimTranscript}
+        <!-- Live Transcript -->
+        <div bind:this={transcriptEl} class="flex-1 overflow-y-auto px-4 py-3 space-y-2">
+          {#if !isListening && !isScreenSharing && transcript.length === 0}
             <div class="text-center py-12 text-gray-400 text-sm">
-              {#if isListening}Listening with speaker diarization...{:else}Transcript will appear here.{/if}
+              Transcript will appear here.
+            </div>
+          {:else if isListening && transcript.length === 0 && !interimTranscript}
+            <div class="text-center py-12">
+              <p class="text-gray-400 text-sm">Listening with speaker diarization...</p>
+              <p class="text-[10px] text-gray-400 mt-2">Make sure you shared with "Share tab audio" enabled</p>
             </div>
           {/if}
 
           {#each transcript as entry (entry.id)}
-            <div class="flex items-start gap-2 {entry.speaker === 'candidate' ? 'flex-row-reverse' : ''}">
-              <div class="w-6 h-6 rounded-full shrink-0 flex items-center justify-center text-[9px] font-bold {entry.speaker === 'candidate' ? 'bg-blue-100 text-blue-700' : 'bg-orange-100 text-orange-700'}">
-                {entry.speaker === 'candidate' ? 'Y' : 'I'}
-              </div>
-              <div class="max-w-[85%] {entry.speaker === 'candidate' ? 'text-right' : 'text-left'}">
-                <p class="text-sm text-gray-800 leading-relaxed {entry.speaker === 'candidate' ? 'bg-blue-50 rounded-xl px-3 py-2 inline-block' : 'bg-gray-50 rounded-xl px-3 py-2 inline-block'}">{entry.content}</p>
-                <p class="text-[10px] text-gray-400 mt-0.5 px-1">
-                  {entry.speaker === 'candidate' ? 'You' : 'Interviewer'} · {Math.floor(entry.timestamp_ms / 60000)}:{((entry.timestamp_ms / 1000) % 60).toFixed(0).padStart(2, '0')}
-                </p>
-              </div>
+            <div class="text-right">
+              <p class="text-sm text-gray-800 leading-relaxed inline-block text-right max-w-[90%]">{entry.content}</p>
+              <p class="text-[10px] text-gray-400 mt-0.5">
+                {entry.speaker === 'candidate' ? 'You' : 'You'} · {new Date(entry.created_at).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true })}
+              </p>
             </div>
           {/each}
 
           {#if interimTranscript}
-            <div class="flex items-start gap-2">
-              <div class="w-6 h-6 rounded-full bg-gray-200 shrink-0 flex items-center justify-center">
-                <span class="w-2 h-2 bg-green-500 rounded-full animate-pulse"></span>
-              </div>
-              <p class="text-sm text-gray-400 italic bg-gray-50 rounded-xl px-3 py-2">{interimTranscript}</p>
+            <div class="text-right">
+              <p class="text-sm text-gray-400 italic inline-block">{interimTranscript}</p>
             </div>
           {/if}
         </div>
 
-        <!-- Manual input (left panel) -->
-        {#if isSessionLive}
-          <div class="border-t border-gray-200 p-3">
-            <p class="text-[10px] text-gray-500 mb-2">
-              {#if isListening}
-                🎧 Listening — speaker diarization active
-              {:else}
-                Type what the interviewer asked →
-              {/if}
-            </p>
-            <div class="flex items-center gap-2">
-              <input type="text" bind:value={manualInput} onkeydown={handleInputKeydown} placeholder="Type interviewer's question..." class="flex-1 px-3 py-2 border border-gray-200 rounded-lg text-sm text-gray-900 focus:outline-none focus:ring-2 focus:ring-blue-500" />
-              <button onclick={handleSendManual} disabled={!manualInput.trim()} class="px-3 py-2 text-xs font-medium bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:opacity-40 shrink-0">Ask AI</button>
-            </div>
-          </div>
-        {/if}
+        <!-- Manual input (left panel) - bottom: REMOVED per user request -->
       </div>
 
       <!-- ═══ RIGHT SIDE: AI Q&A ═══ -->
@@ -956,18 +1015,7 @@
               <svg class="w-3.5 h-3.5" fill="currentColor" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/></svg>
               {timerDisplay()}
             </div>
-            <!-- Auto/Manual Toggle -->
-            <button
-              onclick={() => (autoAnswer = !autoAnswer)}
-              class="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-full border transition-all {autoAnswer ? 'border-green-400 bg-green-50 text-green-700' : 'border-orange-300 bg-orange-50 text-orange-700'}"
-            >
-              {#if autoAnswer}
-                <span class="w-2 h-2 bg-green-500 rounded-full animate-pulse"></span> ⚡ Auto
-              {:else}
-                <span class="w-2 h-2 bg-orange-500 rounded-full"></span> ✋ Manual
-              {/if}
-            </button>
-            <button onclick={() => (showEndConfirm = true)} class="px-3 py-1.5 bg-red-500 text-white text-xs rounded-lg font-medium hover:bg-red-600">End</button>
+            <button onclick={() => (showEndConfirm = true)} class="px-4 py-1.5 bg-red-500 text-white text-xs rounded-full font-medium hover:bg-red-600">End</button>
           </div>
         </div>
 
@@ -975,8 +1023,8 @@
         <div bind:this={answersEl} class="flex-1 overflow-y-auto px-5 py-4 space-y-5">
           {#if aiAnswers.length === 0 && pendingQuestions.length === 0 && !isThinking}
             <div class="text-center py-20 text-gray-400">
-              <p class="text-sm">AI answers will appear here when questions are detected.</p>
-              <p class="text-[10px] mt-2">Questions from interviewer are auto-detected with speaker diarization.</p>
+              <p class="text-sm font-medium">No messages yet.</p>
+              <p class="text-xs mt-1">Click "AI Answer" to start!</p>
             </div>
           {/if}
 
@@ -1044,16 +1092,28 @@
           {/if}
         </div>
 
-        <!-- Bottom bar -->
-        <div class="border-t border-gray-200 px-5 py-3 flex items-center justify-between">
-          <div class="flex items-center gap-3">
-            <button onclick={() => { aiAnswers = []; pendingQuestions = []; }} class="text-xs text-gray-400 hover:text-gray-600">✕ Clear</button>
-            <span class="text-[9px] text-gray-300">Q:{metrics.questionsDetected} A:{metrics.answersGenerated} ~{metrics.avgLatencyMs}ms</span>
-          </div>
+        <!-- Right panel: Manual message input -->
+        <div class="border-t border-gray-200 px-5 py-3">
           <div class="flex items-center gap-2">
-            <input type="text" bind:value={rightPanelInput} onkeydown={handleRightPanelKeydown} placeholder="Type a question..." class="w-64 px-3 py-2 border border-gray-200 rounded-lg text-sm text-gray-900 focus:outline-none focus:ring-2 focus:ring-blue-500" />
-            <button onclick={handleSendRightPanel} disabled={!rightPanelInput.trim()} class="px-3 py-2 text-sm font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-40">Send</button>
+            <input type="text" bind:value={rightPanelInput} onkeydown={handleRightPanelKeydown} placeholder="Type a manual message..." class="flex-1 px-3 py-2 border border-gray-200 rounded-full text-sm text-gray-900 focus:outline-none focus:ring-2 focus:ring-blue-500" />
+            <button onclick={takeScreenshot} class="p-2 text-gray-400 hover:text-gray-600 border border-gray-200 rounded-full" title="Screenshot">
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 9a2 2 0 012-2h.93a2 2 0 001.664-.89l.812-1.22A2 2 0 0110.07 4h3.86a2 2 0 011.664.89l.812 1.22A2 2 0 0018.07 7H19a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V9z" /><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 13a3 3 0 11-6 0 3 3 0 016 0z" /></svg>
+            </button>
+            <button onclick={handleSendRightPanel} disabled={!rightPanelInput.trim()} class="px-4 py-2 text-sm font-medium text-gray-600 border border-gray-200 rounded-full hover:bg-gray-50 disabled:opacity-40">Send</button>
           </div>
+        </div>
+
+        <!-- Bottom Action Buttons: Answer + Screenshot -->
+        <div class="border-t border-gray-200 px-5 py-3 flex items-center gap-3">
+          <button onclick={handleAnswerButton} class="flex-1 py-3 bg-blue-600 text-white text-sm font-semibold rounded-full hover:bg-blue-700 flex items-center justify-center gap-2">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z" /></svg>
+            Answer
+          </button>
+          <button onclick={takeScreenshot} class="flex items-center gap-2 px-5 py-3 text-sm font-medium text-gray-600 border border-gray-200 rounded-full hover:bg-gray-50">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 9a2 2 0 012-2h.93a2 2 0 001.664-.89l.812-1.22A2 2 0 0110.07 4h3.86a2 2 0 011.664.89l.812 1.22A2 2 0 0018.07 7H19a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V9z" /><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 13a3 3 0 11-6 0 3 3 0 016 0z" /></svg>
+            Screenshot
+          </button>
+          <button onclick={() => { aiAnswers = []; pendingQuestions = []; }} class="px-4 py-3 text-xs text-gray-400 hover:text-gray-600 border border-gray-200 rounded-full">Clear</button>
         </div>
       </div>
     </div>

@@ -596,17 +596,22 @@ async def transcribe_websocket(websocket: WebSocket):
 
             async def forward_audio():
                 """Forward audio from browser to Deepgram."""
+                chunk_count = 0
                 try:
                     while True:
                         message = await websocket.receive()
                         if "bytes" in message:
-                            await deepgram_ws.send(message["bytes"])
+                            audio_bytes = message["bytes"]
+                            chunk_count += 1
+                            if chunk_count <= 3:
+                                print(f"[TRANSCRIBE] Forwarding audio chunk #{chunk_count}, size={len(audio_bytes)} bytes")
+                            await deepgram_ws.send(audio_bytes)
                         elif "text" in message:
                             data = message.get("text", "")
                             if data == "close":
                                 break
-                except (WebSocketDisconnect, Exception):
-                    pass
+                except (WebSocketDisconnect, Exception) as e:
+                    print(f"[TRANSCRIBE] forward_audio ended: {type(e).__name__} (sent {chunk_count} chunks)")
                 finally:
                     try:
                         await deepgram_ws.send(b'')
@@ -618,8 +623,9 @@ async def transcribe_websocket(websocket: WebSocket):
                 try:
                     async for message in deepgram_ws:
                         result = json.loads(message)
+                        msg_type = result.get("type", "")
 
-                        if result.get("type") == "Results":
+                        if msg_type == "Results":
                             channel = result.get("channel", {})
                             alternatives = channel.get("alternatives", [])
                             if not alternatives:
@@ -632,6 +638,8 @@ async def transcribe_websocket(websocket: WebSocket):
 
                             if not text.strip():
                                 continue
+
+                            print(f"[TRANSCRIBE] Deepgram result: final={is_final} text='{text[:50]}'")
 
                             # Extract speaker from diarization
                             # Deepgram diarize returns speaker IDs in words
@@ -875,3 +883,134 @@ async def detect_question_endpoint(
         "category": result.category,
     }
 
+
+
+# ─── Screenshot AI Analysis ───────────────────────────────────────────────────
+
+class _ScreenshotAssistRequest(_BaseModel):
+    image: str  # base64 data URL (data:image/png;base64,...)
+
+
+@router.post("/sessions/{session_id}/screenshot-assist")
+async def screenshot_assist(
+    session_id: str,
+    data: _ScreenshotAssistRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    """
+    Analyze a screenshot from the shared screen and provide AI assistance.
+    Uses a vision-capable model (OpenAI GPT-4o, Gemini, etc.) to read the screen content.
+    Falls back to describing what was detected if no vision model is available.
+    """
+    session = await MeetingService.get_session(db, session_id, current_user.id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+
+    image_data = data.image
+    # Strip the data URL prefix if present
+    if image_data.startswith("data:"):
+        image_data = image_data.split(",", 1)[1] if "," in image_data else image_data
+
+    role = session.role or "candidate"
+    company = session.company or "the company"
+    interview_type = session.session_type or "interview"
+
+    # Try OpenAI vision first
+    import httpx
+
+    async def generate_vision_response():
+        openai_key = settings.openai_api_key
+        gemini_key = settings.gemini_api_key
+
+        if openai_key:
+            # Use OpenAI GPT-4o vision
+            async with httpx.AsyncClient(timeout=60) as client:
+                response = await client.post(
+                    "https://api.openai.com/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {openai_key}", "Content-Type": "application/json"},
+                    json={
+                        "model": "gpt-4o-mini",
+                        "stream": True,
+                        "messages": [
+                            {
+                                "role": "system",
+                                "content": (
+                                    f"You are an AI assistant helping a candidate in a live {interview_type} "
+                                    f"for the role of {role} at {company}. "
+                                    "Analyze the screenshot from their meeting screen. "
+                                    "If there's a question visible, provide a clear, concise answer. "
+                                    "If it shows code, a diagram, or a problem, explain what you see and help the candidate respond. "
+                                    "Be brief and actionable — this is real-time assistance."
+                                ),
+                            },
+                            {
+                                "role": "user",
+                                "content": [
+                                    {"type": "text", "text": "Analyze this screenshot from my meeting and help me respond:"},
+                                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image_data}"}},
+                                ],
+                            },
+                        ],
+                        "max_tokens": 1000,
+                    },
+                )
+
+                if response.status_code != 200:
+                    error_text = response.text
+                    yield f"data: {json.dumps({'content': f'Vision API error: {error_text}'})}\n\n"
+                    yield "data: [DONE]\n\n"
+                    return
+
+                async for line in response.aiter_lines():
+                    if line.startswith("data: "):
+                        data_str = line[6:]
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(data_str)
+                            delta = chunk.get("choices", [{}])[0].get("delta", {})
+                            content = delta.get("content", "")
+                            if content:
+                                yield f"data: {json.dumps({'content': content})}\n\n"
+                        except:
+                            pass
+                yield "data: [DONE]\n\n"
+
+        elif gemini_key:
+            # Use Google Gemini vision
+            import google.generativeai as genai
+            import base64
+
+            genai.configure(api_key=gemini_key)
+            model = genai.GenerativeModel("gemini-1.5-flash")
+
+            image_bytes = base64.b64decode(image_data)
+            
+            response = model.generate_content(
+                [
+                    f"You are helping a candidate in a live {interview_type} for {role} at {company}. "
+                    "Analyze this screenshot and provide a helpful answer. Be brief and actionable.",
+                    {"mime_type": "image/png", "data": image_bytes},
+                ],
+                stream=True,
+            )
+
+            for chunk in response:
+                if chunk.text:
+                    yield f"data: {json.dumps({'content': chunk.text})}\n\n"
+            yield "data: [DONE]\n\n"
+
+        else:
+            yield f"data: {json.dumps({'content': 'No vision-capable AI model configured. Set OPENAI_API_KEY or GEMINI_API_KEY in .env to enable screenshot analysis.'})}\n\n"
+            yield "data: [DONE]\n\n"
+
+    return StreamingResponse(
+        generate_vision_response(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )

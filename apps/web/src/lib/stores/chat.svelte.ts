@@ -1,11 +1,28 @@
 import type { Conversation, Message } from '$lib/types/chat';
 
-const STORAGE_KEY = 'krysa_chat_conversations';
+const STORAGE_PREFIX = 'krysa_chat_';
+
+function getUserId(): string {
+  if (typeof window === 'undefined') return 'anon';
+  // Extract user ID from the JWT token payload
+  const token = localStorage.getItem('access_token');
+  if (!token) return 'anon';
+  try {
+    const payload = JSON.parse(atob(token.split('.')[1]));
+    return payload.sub || payload.user_id || payload.email || 'anon';
+  } catch {
+    return 'anon';
+  }
+}
+
+function getStorageKey(): string {
+  return `${STORAGE_PREFIX}${getUserId()}`;
+}
 
 function loadFromStorage(): Conversation[] {
   if (typeof window === 'undefined') return [];
   try {
-    const data = localStorage.getItem(STORAGE_KEY);
+    const data = localStorage.getItem(getStorageKey());
     if (data) return JSON.parse(data);
   } catch { /* ignore parse errors */ }
   return [];
@@ -14,7 +31,7 @@ function loadFromStorage(): Conversation[] {
 function saveToStorage(conversations: Conversation[]) {
   if (typeof window === 'undefined') return;
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(conversations));
+    localStorage.setItem(getStorageKey(), JSON.stringify(conversations));
   } catch { /* ignore quota errors */ }
 }
 
@@ -53,6 +70,11 @@ function createChatStore() {
 
   function persist() {
     saveToStorage(conversations);
+  }
+
+  function reload() {
+    conversations = loadFromStorage();
+    activeConversationId = conversations.length > 0 ? conversations[0].id : null;
   }
 
   function createConversation(): Conversation {
@@ -191,6 +213,7 @@ function createChatStore() {
     updateTitle,
     setSearchQuery,
     setIsStreaming,
+    reload,
   };
 }
 
