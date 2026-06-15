@@ -1,0 +1,23 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: krysa-api
+  namespace: krysa-platform
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: krysa-api
+  template:
+    metadata:
+      labels:
+        app: krysa-api
+    spec:
+      containers:
+        - name: api
+          image: krysa-api:latest
+          ports:
+            - containerPort: 8000
+          envFrom:
+            - secretRef:
+                name: krysa-secrets

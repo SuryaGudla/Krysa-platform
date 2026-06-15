@@ -1,0 +1,117 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  body {
+    @apply bg-brand-dark text-white antialiased;
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+  }
+
+  ::selection {
+    @apply bg-brand-cyan/30 text-white;
+  }
+
+  /* Custom scrollbar */
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  ::-webkit-scrollbar-track {
+    @apply bg-transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    @apply bg-brand-border rounded-full;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    @apply bg-gray-500;
+  }
+}
+
+@layer components {
+  /* ─── 3D Glass Card ─────────────────────────────────────────────── */
+  .glass-card {
+    @apply bg-brand-card/80 backdrop-blur-xl border border-brand-border/50 rounded-2xl shadow-3d;
+    background: linear-gradient(135deg, rgba(26, 35, 64, 0.8) 0%, rgba(15, 22, 41, 0.9) 100%);
+  }
+
+  .glass-card-hover {
+    @apply glass-card transition-all duration-300;
+  }
+  .glass-card-hover:hover {
+    @apply border-brand-cyan/30 shadow-glow;
+    transform: translateY(-2px);
+  }
+
+  /* ─── Brand Button ──────────────────────────────────────────────── */
+  .btn-brand {
+    @apply px-5 py-2.5 rounded-xl font-medium text-sm text-white transition-all duration-300;
+    background: linear-gradient(135deg, #00d4ff 0%, #3b82f6 50%, #a855f7 100%);
+    box-shadow: 0 4px 15px rgba(0, 212, 255, 0.3);
+  }
+  .btn-brand:hover {
+    box-shadow: 0 6px 25px rgba(0, 212, 255, 0.5);
+    transform: translateY(-1px);
+  }
+  .btn-brand:active {
+    transform: translateY(0);
+  }
+
+  .btn-ghost {
+    @apply px-4 py-2 rounded-xl text-sm font-medium text-gray-300 border border-brand-border hover:border-brand-cyan/50 hover:text-white transition-all duration-200;
+  }
+
+  /* ─── Input Styles ──────────────────────────────────────────────── */
+  .input-brand {
+    @apply w-full px-4 py-3 bg-brand-darker/50 border border-brand-border rounded-xl text-sm text-white placeholder-gray-500 focus:outline-none focus:border-brand-cyan/50 focus:ring-2 focus:ring-brand-cyan/20 transition-all duration-200;
+  }
+
+  /* ─── Gradient Text ─────────────────────────────────────────────── */
+  .text-gradient {
+    @apply bg-clip-text text-transparent;
+    background-image: linear-gradient(135deg, #00d4ff 0%, #3b82f6 50%, #a855f7 100%);
+  }
+
+  /* ─── Glowing Orbs (decorative) ─────────────────────────────────── */
+  .orb {
+    @apply absolute rounded-full blur-3xl opacity-20 pointer-events-none;
+  }
+  .orb-cyan {
+    @apply orb bg-brand-cyan;
+  }
+  .orb-purple {
+    @apply orb bg-brand-purple;
+  }
+
+  /* ─── Prose (markdown) ──────────────────────────────────────────── */
+  .prose pre {
+    @apply bg-brand-darker text-gray-100 rounded-b-lg p-4 overflow-x-auto text-sm border border-brand-border;
+  }
+  .prose code {
+    @apply text-sm text-brand-cyan;
+  }
+  .prose pre code {
+    @apply bg-transparent p-0 text-gray-100;
+  }
+  .code-block-wrapper {
+    @apply rounded-lg overflow-hidden shadow-3d-sm border border-brand-border;
+  }
+  .prose p {
+    @apply my-2;
+  }
+  .prose ul, .prose ol {
+    @apply my-2 pl-6;
+  }
+  .prose blockquote {
+    @apply border-l-4 border-brand-cyan pl-4 italic text-gray-400 my-3;
+  }
+  .prose table {
+    @apply w-full border-collapse my-3;
+  }
+  .prose th, .prose td {
+    @apply border border-brand-border px-3 py-2 text-sm;
+  }
+  .prose th {
+    @apply bg-brand-card font-semibold text-gray-200;
+  }
+}
